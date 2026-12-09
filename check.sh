@@ -68,5 +68,18 @@ for want in 1999 2000; do
         { printf 'FAIL precedence: expected --port %s\n' "$want"; fail=1; }
 done
 
+# README index must list exactly the recipes on disk.
+mapfile -t indexed < <(awk '{ if (substr($0,1,2) != "| ") next
+    n = index($0, "\140"); if (!n) next
+    rest = substr($0, n + 1); m = index(rest, "\140"); if (!m) next
+    p = substr(rest, 1, m - 1); if (p ~ /\//) print p }' "$REPO/README.md")
+if ((${#indexed[@]} != count)); then
+    printf 'FAIL README index lists %d recipes, %d on disk\n' "${#indexed[@]}" "$count"
+    fail=1
+fi
+for rel in "${indexed[@]}"; do
+    [[ -f $REPO/recipes/$rel.env ]] || { printf 'FAIL README index cites missing %s\n' "$rel"; fail=1; }
+done
+
 printf '%d recipes checked, %s\n' "$count" "$([[ $fail == 0 ]] && echo PASS || echo FAIL)"
 exit "$fail"

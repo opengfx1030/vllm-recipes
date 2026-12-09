@@ -145,7 +145,10 @@ launcher_env=(
     PYTORCH_TUNABLEOP_ENABLED PYTORCH_TUNABLEOP_TUNING PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED
     PYTORCH_TUNABLEOP_FILENAME VLLM_TUNED_CONFIG_FOLDER VLLM_PLE_CPU_OFFLOAD
     VLLM_PLE_OFFLOAD_READY_TIMEOUT VLLM_PLE_QUANT_DIR VLLM_PP_LAYER_PARTITION
-    PYTORCH_CUDA_ALLOC_CONF
+    PYTORCH_CUDA_ALLOC_CONF VLLM_USE_RUST_FRONTEND VLLM_RUST_FRONTEND_PATH
+    VLLM_RDNA2_W4A8_SDOT4 VLLM_RDNA_AR VLLM_RDNA_AR_TWOSHOT_KB
+    VLLM_INKLING2_LOOPCD_ALPHA VLLM_INKLING2_LOOPCD_MODE VLLM_INKLING2_LOOPCD_ADAPTIVE
+    VLLM_INKLING2_LOOPCD_BETA VLLM_INKLING2_LOOPCD_BLEND_BLOCKS VLLM_INKLING2_LOOPCD_WEAK_PASS
 )
 
 env_names() {
@@ -153,6 +156,9 @@ env_names() {
         printf '%s\n' "${launcher_env[@]}"
         printf '%s\n' "${keys[@]}"
     } | while IFS= read -r name; do
+        case $name in
+            RDNA_AR | TUNABLEOP) continue ;;
+        esac
         case $name in
             VLLM_* | NCCL_* | RCCL_* | HSA_* | TORCH_* | PYTORCH_* | OMP_* | PYTHON* | \
                 TOKENIZERS_* | FLASH_* | HIP_* | ROCM_* | RDNA_* | GPU_* | TRITON_* | \
@@ -166,6 +172,9 @@ env_names() {
 # --- export the environment knobs only ------------------------------------
 for key in "${keys[@]}"; do
     case $key in
+        RDNA_AR | TUNABLEOP) continue ;;
+    esac
+    case $key in
         VLLM_* | NCCL_* | RCCL_* | HSA_* | TORCH_* | PYTORCH_* | OMP_* | PYTHON* | \
             TOKENIZERS_* | FLASH_* | HIP_* | ROCM_* | RDNA_* | GPU_* | TRITON_* | \
             HF_* | TRANSFORMERS_* | TUNABLEOP* | TUNEOP_*)
@@ -178,7 +187,22 @@ done
 MODEL=${MODEL:-}
 SERVED_NAME=${SERVED_NAME:-}
 SEQS=${SEQS:-8}
-MAXBAT=${MAXBAT:-2048}
+MAXBAT=${MAXBAT:-}
+if [[ -z $MAXBAT ]]; then
+    # A prefill chunk ends on a mamba state block boundary: the attention page
+    # is 1024 tokens for FP16 KV, 2048 for packed KV + FP16 SSM, 3072 for
+    # packed KV + FP32 SSM. Two blocks per step keeps two requests prefilling.
+    case ${EXTRA_ARGS:-} in
+        *int4_fp16_block*)
+            if [[ ${EXTRA_ARGS:-} == *"--mamba-ssm-cache-dtype float16"* ]]; then
+                MAXBAT=4096
+            else
+                MAXBAT=6144
+            fi
+            ;;
+        *) MAXBAT=2048 ;;
+    esac
+fi
 MAXLEN=${MAXLEN:-}
 MIN_MAXLEN=${MIN_MAXLEN:-}
 KV=${KV:-}
@@ -214,6 +238,27 @@ MM_PROCESSOR_KWARGS=${MM_PROCESSOR_KWARGS:-'{"max_pixels":1605632}'}
 PLE=${PLE:-}
 PLE_QUANT_DIR=${PLE_QUANT_DIR:-${VLLM_PLE_QUANT_DIR:-}}
 PCI_BUSES=${PCI_BUSES:-}
+P2P=${P2P:-1}
+ALLOC_CONF=${ALLOC_CONF:-}
+W4A8=${W4A8:-}
+RDNA_AR=${RDNA_AR:-}
+RUST_FRONTEND=${RUST_FRONTEND:-0}
+MTP_DYNAMIC_MODE=${MTP_DYNAMIC_MODE:-static}
+MTP_DYNAMIC_SCHEDULE=${MTP_DYNAMIC_SCHEDULE:-}
+MTP_ADAPTIVE_OPTIONS=${MTP_ADAPTIVE_OPTIONS:-'{}'}
+CG_PREFILL_SIZES=${CG_PREFILL_SIZES:-}
+CG_DECODE_REQ_SIZES=${CG_DECODE_REQ_SIZES:-}
+DECODE_STALL_MS=${DECODE_STALL_MS:-}
+DECODE_SHARE=${DECODE_SHARE:-}
+DECODE_STALL_MAX_OVERHEAD=${DECODE_STALL_MAX_OVERHEAD:-}
+DECODE_STALL_FIT_ALL=${DECODE_STALL_FIT_ALL:-}
+# Legacy env spellings stay accepted; the CLI keys win and reach the child.
+DECODE_STALL_MS=${DECODE_STALL_MS:-${VLLM_RDNA_DECODE_STALL_MS:-}}
+DECODE_SHARE=${DECODE_SHARE:-${VLLM_RDNA_DECODE_SHARE:-}}
+DECODE_STALL_MAX_OVERHEAD=${DECODE_STALL_MAX_OVERHEAD:-${VLLM_DECODE_STALL_MAX_OVERHEAD:-}}
+DECODE_STALL_FIT_ALL=${DECODE_STALL_FIT_ALL:-${VLLM_DECODE_STALL_FIT_ALL:-}}
+unset VLLM_RDNA_DECODE_STALL_MS VLLM_RDNA_DECODE_SHARE \
+    VLLM_DECODE_STALL_MAX_OVERHEAD VLLM_DECODE_STALL_FIT_ALL
 IMAGE=${IMAGE:-ghcr.io/opengfx1030/vllm-rdna:nightly}
 
 # --- checks ----------------------------------------------------------------
@@ -226,6 +271,11 @@ done
 if [[ -n $MIN_MAXLEN && -n $MAXLEN ]] && ((MAXLEN < MIN_MAXLEN)); then
     die "MAXLEN=$MAXLEN is below the $MIN_MAXLEN floor required by this recipe"
 fi
+
+# --- recipe aliases --------------------------------------------------------
+# W4A8 and RDNA_AR are the recipe-facing names; the env vars stay overridable.
+[[ -n ${W4A8:-} ]] && export VLLM_RDNA2_W4A8_SDOT4=${VLLM_RDNA2_W4A8_SDOT4:-$W4A8}
+[[ -n ${RDNA_AR:-} ]] && export VLLM_RDNA_AR=${VLLM_RDNA_AR:-$RDNA_AR}
 
 # --- PLE n-gram table ------------------------------------------------------
 if [[ -z $PLE ]]; then
@@ -255,13 +305,41 @@ case $PLE in
             unset VLLM_PLE_CPU_OFFLOAD
         fi
         ;;
-    exl3)
+    exl3 | hi2-disk)
         unset VLLM_PLE_QUANT_DIR
         PLE_QUANT_DIR=
         export VLLM_PLE_CPU_OFFLOAD=1
         export VLLM_PLE_OFFLOAD_READY_TIMEOUT=${VLLM_PLE_OFFLOAD_READY_TIMEOUT:-3600}
         ;;
-    *) die "PLE must be bf16, int4, int4-disk or exl3 (got '$PLE')" ;;
+    engram-disk)
+        unset VLLM_PLE_QUANT_DIR VLLM_PLE_CPU_OFFLOAD
+        PLE_QUANT_DIR=
+        engram_disk=1
+        ;;
+    *) die "PLE must be bf16, int4, int4-disk, exl3, hi2-disk or engram-disk (got '$PLE')" ;;
+esac
+engram_disk=${engram_disk:-0}
+
+# P2P=0 disables PCIe peer-to-peer entirely (rdna_ar off, RCCL over SHM).
+case $P2P in
+    1) ;;
+    0) export VLLM_RDNA_AR=0 NCCL_P2P_DISABLE=1 ;;
+    *) die "P2P must be 1 or 0 (got '$P2P')" ;;
+esac
+
+# PLE offload has to be known before ALLOC_CONF=auto is resolved.
+case $ALLOC_CONF in
+    false) export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:False} ;;
+    true) export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True} ;;
+    auto)
+        if [[ ${VLLM_PLE_CPU_OFFLOAD:-0} == 1 ]]; then
+            export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:False}
+        else
+            export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+        fi
+        ;;
+    "") ;;
+    *) die "ALLOC_CONF must be false, true or auto (got '$ALLOC_CONF')" ;;
 esac
 
 # --- runtime defaults shared by both modes ---------------------------------
@@ -274,6 +352,8 @@ export VLLM_BATCH_INVARIANT=${VLLM_BATCH_INVARIANT:-0}
 export ROCPROFILER_REGISTER_ENABLED=${ROCPROFILER_REGISTER_ENABLED:-0}
 export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1} TRANSFORMERS_OFFLINE=${TRANSFORMERS_OFFLINE:-1}
 TPP=$((TP * PP))
+hip_explicit=0
+if [[ -n ${HIP_VISIBLE_DEVICES:-} || -n ${GPUIDS:-} ]]; then hip_explicit=1; fi
 export HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-${GPUIDS:-0,1,2,3}}
 gpu_line="HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-${GPUIDS:-0,1,2,3}}"
 tunableop_line="resolved at launch"
@@ -281,7 +361,7 @@ tunableop_line="resolved at launch"
 # PCI_BUSES -> HIP indices (rank order). Buses survive card/riser moves; a HIP
 # index does not. Needs a python with torch on this host, so it runs for both
 # modes from $VENV when that exists.
-if [[ -n $PCI_BUSES && -z ${HIP_VISIBLE_DEVICES:-} ]]; then
+if [[ -n $PCI_BUSES && $hip_explicit == 0 ]]; then
     read -r -a buses <<<"${PCI_BUSES//,/ }"
     ((${#buses[@]} == TPP)) || die "PCI_BUSES lists ${#buses[@]} GPUs but TP*PP is $TPP"
     py=""
@@ -402,7 +482,19 @@ esac
 declare -a spec_args=()
 capture_sizes=${CG_SIZES:-'[1,2,4,8]'}
 if [[ $MTP != 0 ]]; then
-    spec_args=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP,\"use_local_argmax_reduction\":true}")
+    spec_extra=""
+    case $MTP_DYNAMIC_MODE in
+        static)
+            [[ -n $MTP_DYNAMIC_SCHEDULE ]] &&
+                spec_extra+=",\"num_speculative_tokens_per_batch_size\":$MTP_DYNAMIC_SCHEDULE"
+            ;;
+        adaptive)
+            spec_extra+=",\"num_speculative_tokens_per_batch_size\":[[1,${SEQS:-8},$MTP]]"
+            spec_extra+=",\"speculator_options\":{\"adaptive_k\":$MTP_ADAPTIVE_OPTIONS}"
+            ;;
+        *) die "MTP_DYNAMIC_MODE must be 'static' or 'adaptive' (got '$MTP_DYNAMIC_MODE')" ;;
+    esac
+    spec_args=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP,\"use_local_argmax_reduction\":true$spec_extra}")
     width=$((MTP + 1))
     sizes=""
     for mult in 1 2 4 8; do sizes="$sizes$((width * mult)),"; done
@@ -421,7 +513,14 @@ else
     comp_config="{"
     [[ -n $COMPILE_MODE ]] && comp_config+="\"mode\":$COMPILE_MODE,"
     comp_config+="\"cudagraph_mode\":\"$CG_MODE\""
-    [[ $CG_CAPTURE_SIZES == 1 ]] && comp_config+=",\"cudagraph_capture_sizes\":$capture_sizes"
+    if [[ -n $CG_PREFILL_SIZES || -n $CG_DECODE_REQ_SIZES ]]; then
+        [[ -n $CG_PREFILL_SIZES ]] &&
+            comp_config+=",\"prefill_cudagraph_capture_token_sizes\":$CG_PREFILL_SIZES"
+        [[ -n $CG_DECODE_REQ_SIZES ]] &&
+            comp_config+=",\"decode_cudagraph_capture_request_sizes\":$CG_DECODE_REQ_SIZES"
+    elif [[ $CG_CAPTURE_SIZES == 1 ]]; then
+        comp_config+=",\"cudagraph_capture_sizes\":$capture_sizes"
+    fi
     comp_config+="$CG_EXTRA}"
 fi
 
@@ -431,6 +530,16 @@ case $SERVE_ENTRY in
     api) py_args=(-m vllm.entrypoints.openai.api_server) ;;
     *) die "SERVE_ENTRY must be 'cli' or 'api' (got '$SERVE_ENTRY')" ;;
 esac
+
+if [[ $RUST_FRONTEND == 1 ]]; then
+    [[ $SERVE_ENTRY == cli ]] || die "RUST_FRONTEND=1 requires SERVE_ENTRY=cli (got '$SERVE_ENTRY')"
+    export VLLM_USE_RUST_FRONTEND=1
+    if [[ $mode == docker ]]; then
+        export VLLM_RUST_FRONTEND_PATH=${VLLM_RUST_FRONTEND_PATH:-/src/vllm/vllm/vllm-rs}
+    else
+        export VLLM_RUST_FRONTEND_PATH=${VLLM_RUST_FRONTEND_PATH:-${source_dir:-}/vllm/vllm-rs}
+    fi
+fi
 
 cmd=("${py_args[@]}" --model "$MODEL")
 [[ -n $SERVED_NAME ]] && cmd+=(--served-model-name "$SERVED_NAME")
@@ -446,6 +555,15 @@ cmd+=(--tensor-parallel-size "$TP" --dtype float16)
 cmd+=(--max-num-seqs "$SEQS" --max-num-batched-tokens "$MAXBAT")
 [[ -n $LPTH ]] && cmd+=(--long-prefill-token-threshold "$LPTH")
 [[ -n $PREFILL_INTERVAL ]] && cmd+=(--prefill-schedule-interval "$PREFILL_INTERVAL")
+[[ -n $DECODE_STALL_MS ]] && cmd+=(--decode-stall-budget-ms "$DECODE_STALL_MS")
+[[ -n $DECODE_SHARE ]] && cmd+=(--decode-time-share "$DECODE_SHARE")
+[[ -n $DECODE_STALL_MAX_OVERHEAD ]] && cmd+=(--decode-stall-max-overhead "$DECODE_STALL_MAX_OVERHEAD")
+case ${DECODE_STALL_FIT_ALL,,} in
+    1 | true) cmd+=(--decode-stall-fit-all) ;;
+    0 | false) cmd+=(--no-decode-stall-fit-all) ;;
+    "") ;;
+    *) die "DECODE_STALL_FIT_ALL must be 1, 0, true, false or empty (got '$DECODE_STALL_FIT_ALL')" ;;
+esac
 [[ -n $DIST_TIMEOUT ]] && cmd+=(--distributed-timeout-seconds "$DIST_TIMEOUT")
 [[ -n $GMEM ]] && cmd+=(--gpu-memory-utilization "$GMEM")
 [[ $KV != auto ]] && cmd+=(--kv-cache-memory-bytes "$KV")
@@ -455,6 +573,10 @@ elif [[ -n $comp_config ]]; then
     cmd+=(--compilation-config "$comp_config")
 fi
 ((${#spec_args[@]})) && cmd+=("${spec_args[@]}")
+
+if [[ $engram_disk == 1 ]]; then
+    cmd+=(--engram-config '{"disk_offload":true}')
+fi
 
 for feat in $FEATURES; do
     case $feat in
