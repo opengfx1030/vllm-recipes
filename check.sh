@@ -57,7 +57,7 @@ for file in "${files[@]}"; do
 done
 
 # Precedence: caller environment < trailing KEY=value.
-probe=qwen3.8/flash-next/awq-w4a16_tp4_mtp0
+probe=qwen/Qwen3.8-Flash-Next/awq-w4a16_tp4_mtp0
 for want in 1999 2000; do
     if [[ $want == 1999 ]]; then
         plan=$(MODEL=/model PORT=1999 PRINT=1 "$REPO/serve.sh" RECIPE="$probe" 2>&1) || plan=""
