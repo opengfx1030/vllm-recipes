@@ -4,8 +4,8 @@ Serve configurations for [opengfx1030/vllm-rdna](https://github.com/opengfx1030/
 on gfx1030 (Radeon PRO V620). One file per model + quantization + topology.
 `serve.sh` resolves a recipe into the environment and the exact `vllm serve`
 command, bare-metal or in the container image. It mirrors
-`rdna_extras@17e592351d`: 45 recipes, and every resolved plan is byte-identical
-to the fork launcher (`check.sh` plus the parity check described below).
+`rdna_extras@5cc78d5202`: 45 recipes, and every resolved plan matches the fork
+launcher (`check.sh` plus `check-upstream.sh`, see [Verification](#verification)).
 
 ## Quick start
 
@@ -38,6 +38,8 @@ recipes/<family>/<model>/<quant>_<parallelism>[_<variant>].env
 lib/        shared layers (base, rdna, qwen-hybrid, per-family defaults)
 serve.sh    loader + launcher (bare and docker)
 check.sh    offline gate: every recipe resolves and prints a plan
+check-upstream.sh  plan parity against the fork launcher
+upstream.map       fork recipe name -> local recipe path
 ```
 
 `<family>` is the engine's architecture family, not the vendor or the release:
@@ -159,7 +161,7 @@ variables; an unrelated caller environment is never forwarded.
   the same table through the CPU sidecar; `hi2-disk` and `exl3` mmap the table
   shipped with the checkpoint; `engram-disk` adds `--engram-config`.
 - TunableOp rows are rocBLAS-build specific. Bare mode uses the fork's
-  hash-matched profile (`TUNEABLEOP_PREFER`), docker uses the image rows, or
+  hash-matched profile (`TUNABLEOP_PREFER`), docker uses the image rows, or
   `TUNABLEOP_DIR=<profile dir>` for a mounted set.
 - `RUST_FRONTEND=1` needs the image/checkout built with `vllm/vllm-rs`.
 - Docker mode runs `--network host` with `/dev/kfd`, `/dev/dri`, video/render
@@ -168,14 +170,18 @@ variables; an unrelated caller environment is never forwarded.
 ## Verification
 
 ```bash
-./check.sh     # every recipe resolves, both modes; precedence and isolation
+./check.sh            # every recipe resolves, both modes; precedence and isolation
+./check-upstream.sh   # same plan through the fork launcher: argv and env
 ```
 
-`check.sh` needs no GPU, venv, or checkpoint (`PRINT=1`). Beyond that, all 45
-plans were compared against the fork launcher on `rdna_extras@17e592351d`:
-identical argv and identical recipe-set environment. The only intentional
-deltas are `VLLM_USE_AOT_COMPILE=0` and `VLLM_DISABLE_COMPILE_CACHE=1` on the
-recipes whose fork file leaves them at the engine default.
+`check.sh` needs no GPU, venv, or checkpoint (`PRINT=1`). `check-upstream.sh`
+fetches `rdna_extras` (or `--tree /path/to/vllm-rdna`) and fails on plan drift,
+an upstream recipe with no local counterpart, or a stale `upstream.map` entry.
+At `5cc78d5202` (checked 2026-12-11) all 45 match: identical argv and identical
+recipe-set environment. The only intentional deltas are
+`VLLM_USE_AOT_COMPILE=0` and `VLLM_DISABLE_COMPILE_CACHE=1` on the recipes
+whose fork file leaves them at the engine default. The commits since
+`17e592351d` touch only CI/build files; no recipe or launcher line changed.
 
 For measured numbers and the reasoning behind each switch, see the fork's
 [`docs/rdna/serving.md`](https://github.com/opengfx1030/vllm-rdna/blob/rdna_extras/docs/rdna/serving.md)
